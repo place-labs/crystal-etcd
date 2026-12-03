@@ -3,12 +3,14 @@ require "./utils"
 
 module Etcd
   class Kv
-    Log = ::Log.for(self)
-    include Utils
+    include Etcd::Utils
 
-    private getter client : Etcd::Client
+    getter stub : Etcdserverpb::KV::Stub
 
-    def initialize(@client = Etcd::Client.new)
+    getter api : Etcd::Api
+
+    def initialize(@api : Etcd::Api)
+      @stub = Etcdserverpb::KV::Stub.new(@api.config)
     end
 
     # Sets a key and value in etcd.
@@ -28,82 +30,150 @@ module Etcd
       ignore_value : Bool? = nil,
       ignore_lease : Bool? = nil,
     )
-      options = {
-        :key          => Base64.strict_encode(key),
-        :value        => Base64.strict_encode(value.to_s),
-        :lease        => lease,
-        :prev_kv      => prev_kv,
-        :ignore_value => ignore_value,
-        :ignore_lease => ignore_lease,
-      }.compact
-      response = client.api.post("/kv/put", options)
+      request = Etcdserverpb::PutRequest.new(
+        key: key.to_slice,
+        value: value.to_slice,
+        lease: lease,
+        prev_kv: prev_kv,
+        ignore_value: ignore_value,
+        ignore_lease: ignore_lease,
+      )
 
-      Model::Put.from_json(response.body)
+      @api.with_retry(idempotent: false) do
+        response = stub.put(request)
+
+        Model::Put.from_grpc(response)
+      end
     end
 
     # Deletes key or range of keys
-    def delete(key, range_end : String? = nil, base64_keys : Bool = true)
-      # Otherwise bypass encoding keys
-      if base64_keys
-        key = Base64.strict_encode(key)
-        range_end = range_end.try &->Base64.strict_encode(String)
+    # Note: base64_keys is deprected now that we use gRPC
+    def delete(key, range_end : Slice(UInt8)? = nil, base64_keys : Bool = true, prev_kv = false)
+      request = Etcdserverpb::DeleteRangeRequest.new(
+        key: key.to_slice,
+        range_end: range_end,
+        prev_kv: prev_kv,
+      )
+
+      @api.with_retry(idempotent: false) do
+        Model::Delete.from_grpc(stub.delete_range(request))
       end
-
-      post_body = {
-        :key       => key,
-        :range_end => range_end,
-      }.compact
-      response = client.api.post("/kv/deleterange", post_body)
-
-      Model::Delete.from_json(response.body)
     end
 
     # Deletes an entire keyspace prefix
-    def delete_prefix(prefix)
-      encoded_prefix = Base64.strict_encode(prefix)
-      range_end = prefix_range_end encoded_prefix
-      delete(encoded_prefix, range_end, base64_keys: false)
+    def delete_prefix(prefix, prev_kv = false)
+      range_end = prefix_range_end prefix
+      delete(prefix, range_end, prev_kv: prev_kv)
     end
 
     # Queries a range of keys
-    def range(key, range_end : String? = nil, limit : Int64 = 0_i64, base64_keys : Bool = true)
-      # Otherwise bypass encoding keys
-      if base64_keys
-        key = Base64.strict_encode(key)
-        range_end = range_end.try &->Base64.strict_encode(String)
+    # Note: base64_keys is deprected now that we use gRPC
+    # A non-zero `revision` reads the store as it was then, raising `CompactedError` if
+    # etcd has compacted it away; 0 reads the latest.
+    def range(key, range_end : Slice(UInt8)? = nil, limit : Int64 = 0_i64, base64_keys : Bool = true, revision : Int64 = 0_i64)
+      request = self.class.range_request(key, range_end, limit, revision)
+      @api.with_retry do
+        Model::Range.from_grpc(stub.range(request))
       end
+    rescue error : GRPC::BadStatus
+      raise CompactedError.from?(error, revision) || error
+    end
 
-      post_body = {
-        :key       => key,
-        :range_end => range_end,
-        :limit     => limit,
-      }.compact
-      response = client.api.post("/kv/range", post_body)
+    # Range that automatically yields each Etcd::Model::Kv
+    def range(key, range_end : Slice(UInt8)? = nil, limit : Int64 = 0_i64, revision : Int64 = 0_i64, &block)
+      range(key, range_end, limit, revision: revision).kvs.each do |kv|
+        yield kv
+      end
+    end
 
-      Model::Range.from_json(response.body)
+    def self.range_request(key, range_end : Slice(UInt8)?, limit : Int64, revision : Int64) : Etcdserverpb::RangeRequest
+      Etcdserverpb::RangeRequest.new(
+        key: key.to_slice,
+        range_end: range_end,
+        limit: limit,
+        revision: revision.zero? ? nil : revision,
+      )
     end
 
     # Query keys beneath a prefix
-    def range_prefix(prefix, limit : Int64 = 0_i64)
-      encoded_prefix = Base64.strict_encode(prefix)
-      range_end = prefix_range_end encoded_prefix
-      range(encoded_prefix, range_end, limit, base64_keys: false)
+    def range_prefix(prefix, limit : Int64 = 0_i64, revision : Int64 = 0_i64)
+      range_end = prefix_range_end prefix
+      range(prefix, range_end, limit, revision: revision)
     end
 
     # Query all keys >= key
     def range_greater_than_or_equal(key)
-      encoded_key = Base64.strict_encode(key)
-      range_end = "\0"
-      range(encoded_key, range_end, base64_keys: false)
+      range_end = "\0".to_slice
+      range(key, range_end: range_end)
     end
 
-    def txn(post_body)
-      response = client.api.post("/kv/txn", post_body)
-      Model::Txn.from_json(response.body).succeeded
+    def txn(compare : Array(Etcdserverpb::Compare), success : Array(Etcdserverpb::RequestOp), failure = [] of Etcdserverpb::RequestOp)
+      # even a read-only txn: simpler than inspecting its operations
+      @api.with_retry(idempotent: false) do
+        response = stub.txn(Etcdserverpb::TxnRequest.new(compare, success, failure))
+        Model::Txn.from_grpc(response).succeeded
+      end
     end
 
-    def compaction(physical : Bool, revision : Int64)
-      client.api.post("/kv/compaction", {:physical => physical, :revision => revision}).success?
+    # Runs `transaction`'s operations if every one of its compares holds.
+    def txn(transaction : Txn) : Bool
+      txn(transaction.compares, transaction.success)
+    end
+
+    # A typed transaction for `#txn`: `Txn.new.compare_absent(key).put(key, value)`.
+    class Txn
+      getter compares = [] of Etcdserverpb::Compare
+      getter success = [] of Etcdserverpb::RequestOp
+
+      def compare_value(key, value) : self
+        @compares << Etcdserverpb::Compare.new(
+          key: key.to_slice,
+          value: value.to_slice,
+          target: Etcdserverpb::Compare::CompareTarget::VALUE,
+          result: Etcdserverpb::Compare::CompareResult::EQUAL,
+        )
+        self
+      end
+
+      def compare_absent(key) : self
+        @compares << Etcdserverpb::Compare.new(
+          key: key.to_slice,
+          version: 0_i64,
+          target: Etcdserverpb::Compare::CompareTarget::VERSION,
+          result: Etcdserverpb::Compare::CompareResult::EQUAL,
+        )
+        self
+      end
+
+      def put(key, value, lease : Int64 = 0_i64) : self
+        @success << Etcdserverpb::RequestOp.new(
+          request_put: Etcdserverpb::PutRequest.new(key: key.to_slice, value: value.to_slice, lease: lease)
+        )
+        self
+      end
+
+      def delete(key) : self
+        @success << Etcdserverpb::RequestOp.new(
+          request_delete_range: Etcdserverpb::DeleteRangeRequest.new(key: key.to_slice)
+        )
+        self
+      end
+    end
+
+    # Discards key history older than `revision`.
+    #
+    # `physical: true` blocks until the compaction has been applied to the backend.
+    #
+    # Unlike other writes, a compaction is retried after a dropped connection: it only moves
+    # forward, so sending it again can't undo another client's work. `CompactedError` therefore
+    # means history before `revision` is already gone, whoever removed it (possibly this call's
+    # own first attempt). A revision past the current one raises `GRPC::BadStatus` ("is a future revision").
+    def compaction(physical : Bool, revision : Int64) : Bool
+      @api.with_retry do
+        stub.compact(Etcdserverpb::CompactionRequest.new(physical: physical, revision: revision)).is_a?(Etcdserverpb::CompactionResponse)
+      end
+    rescue error : GRPC::BadStatus
+      raise CompactedError.from?(error, revision) || error
     end
 
     # Non-Standard Requests
@@ -113,98 +183,99 @@ module Etcd
     #
     # Wrapper over the etcd transaction API.
     def put_not_exists(key : String, value, lease : Int64 = 0_i64) : Bool
-      key = Base64.strict_encode(key)
-      value = Base64.strict_encode(value.to_s)
-      post_body = {
-        :compare => [{
-          :key    => key,
-          :value  => Base64.strict_encode("0"),
-          :target => "VERSION",
-          :result => "EQUAL",
-        }],
-        :success => [{
-          :request_put => {
-            :key          => key,
-            :value        => value,
-            :lease        => lease,
-            :ignore_lease => false,
-          },
-        }],
-      }
+      compare = [
+        Etcdserverpb::Compare.new(
+          key: key.to_slice,
+          value: "0".to_slice,
+          target: Etcdserverpb::Compare::CompareTarget::VERSION,
+          result: Etcdserverpb::Compare::CompareResult::EQUAL,
+        ),
+      ]
 
-      response = client.api.post("/kv/txn", post_body)
-      Model::Txn.from_json(response.body).succeeded
+      success = [
+        Etcdserverpb::RequestOp.new(
+          request_put: Etcdserverpb::PutRequest.new(
+            key: key.to_slice,
+            value: value.to_slice,
+            lease: lease,
+            ignore_lease: false,
+          )
+        ),
+      ]
+
+      txn(compare, success)
     end
 
     # Moves a value from `key` to `key_destination`, deleting the kv at `key` in the process.
-    def move(key : String, key_destination : String, value, lease : Int64 = 0_i64) : Bool
-      key_o = Base64.strict_encode(key)
-      key_d = Base64.strict_encode(key_destination)
-      value = Base64.strict_encode(value.to_s)
+    def move(key : String, key_destination : String, lease : Int64 = 0_i64) : Bool
+      key_o = key.to_slice
+      key_d = key_destination.to_slice
+      if value = get(key)
+        compare = [
+          Etcdserverpb::Compare.new(
+            key: key_d,
+            value: "0".to_slice,
+            target: Etcdserverpb::Compare::CompareTarget::VERSION,
+            result: Etcdserverpb::Compare::CompareResult::EQUAL,
+          ),
+          Etcdserverpb::Compare.new(
+            key: key_o,
+            value: "0".to_slice,
+            target: Etcdserverpb::Compare::CompareTarget::VERSION,
+            result: Etcdserverpb::Compare::CompareResult::NOT_EQUAL,
+          ),
+        ]
 
-      post_body = {
-        :compare => [
-          {
-            :key    => key_d,
-            :value  => Base64.strict_encode("0"),
-            :target => "VERSION",
-            :result => "EQUAL",
-          },
-          {
-            :key    => key_o,
-            :value  => Base64.strict_encode("0"),
-            :target => "VERSION",
-            :result => "NOT_EQUAL",
-          },
-        ],
-        :success => [
-          {
-            :request_put => {
-              :key          => key_d,
-              :value        => value,
-              :lease        => lease,
-              :ignore_lease => false,
-            },
-          },
-          {
-            :request_delete_range => {
-              :key          => key_o,
-              :value        => value,
-              :lease        => lease,
-              :ignore_lease => false,
-            },
-          },
-        ],
-      }
+        success = [
+          Etcdserverpb::RequestOp.new(
+            request_put: Etcdserverpb::PutRequest.new(
+              key: key_d,
+              value: value.to_slice,
+              lease: lease,
+              ignore_lease: false,
+            )
+          ),
+          Etcdserverpb::RequestOp.new(
+            request_delete_range: Etcdserverpb::DeleteRangeRequest.new(
+              key: key_o,
+            )
+          ),
+        ]
 
-      response = client.api.post("/kv/txn", post_body)
-      Model::TxnResponse.from_json(response.body).succeeded
+        txn(compare, success)
+      else
+        false
+      end
     end
 
     # Sets a `key` if the given `previous_value` matches the existing value for `key`
     #
     # Wrapper over the etcd transaction API.
     def compare_and_swap(key, value, previous_value, lease_id : Int64 = 0_i64) : Bool
-      encoded_key = Base64.strict_encode(key)
-      encoded_value = Base64.strict_encode(value.to_s)
-      encoded_previous_value = Base64.strict_encode(previous_value.to_s)
-      post_body = {
-        :compare => [{
-          :key    => encoded_key,
-          :value  => encoded_previous_value,
-          :target => "VALUE",
-          :result => "EQUAL",
-        }],
-        :success => [{
-          :request_put => {
-            :key   => encoded_key,
-            :value => encoded_value,
-            :lease => lease_id,
-          },
-        }],
-      }
+      encoded_key = key.to_slice
+      encoded_value = value.to_slice
+      encoded_previous_value = previous_value.to_slice
 
-      Model::Txn.from_json(client.api.post("/kv/txn", post_body).body).succeeded
+      compare = [
+        Etcdserverpb::Compare.new(
+          key: encoded_key,
+          value: encoded_previous_value,
+          target: Etcdserverpb::Compare::CompareTarget::VALUE,
+          result: Etcdserverpb::Compare::CompareResult::EQUAL,
+        ),
+      ]
+
+      success = [
+        Etcdserverpb::RequestOp.new(
+          request_put: Etcdserverpb::PutRequest.new(
+            key: encoded_key,
+            value: encoded_value,
+            lease: lease_id,
+          )
+        ),
+      ]
+
+      txn(compare, success)
     end
 
     def get(key) : String?

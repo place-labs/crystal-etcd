@@ -38,7 +38,7 @@ module Etcd
 
       client.kv.put("#{TEST_PREFIX}_endpoint_test", "before_failure")
 
-      client.api.rotate_endpoints
+      client.api.reconnect # this will hit the bad endpoint
 
       client.kv.put("#{TEST_PREFIX}_endpoint_test", "after_failure")
     end
@@ -57,37 +57,42 @@ module Etcd
     end
 
     it "should bail out with a connection error if a single endpoint fails" do
-      client = Etcd::Client.new(URI.parse(NONEXISTENT_ENDPOINT))
-
       expect_raises(Etcd::ConnectionError) do
-        client.kv.get("#{TEST_PREFIX}_endpoint_test")
+        client = Etcd::Client.new(URI.parse(NONEXISTENT_ENDPOINT))
       end
     end
 
     it "should bail out with a connection error if all endpoints fail" do
-      client = Etcd::Client.new(
-        endpoints: [
-          URI.parse(NONEXISTENT_ENDPOINT),
-          URI.parse(NONEXISTENT_ENDPOINT),
-        ]
-      )
-
       expect_raises(Etcd::ConnectionError) do
-        client.kv.get("#{TEST_PREFIX}_endpoint_test")
+        client = Etcd::Client.new(
+          endpoints: [
+            URI.parse(NONEXISTENT_ENDPOINT),
+            URI.parse(NONEXISTENT_ENDPOINT),
+          ]
+        )
       end
     end
 
-    it "should set the version properly" do
-      version = "v3beta"
-      client = Etcd::Client.new(
-        api_version: version,
-        endpoints: [
-          URI.parse(NONEXISTENT_ENDPOINT),
-          URI.parse("http://localhost:2379"),
-        ]
-      )
+    it "reconnects on error" do
+      key0, value0 = "#{TEST_PREFIX}/foo", "bar"
 
-      client.api.api_version.should eq version
+      client = Etcd.from_env
+      client.api.max_retries = 1
+      client.kv.put(key0, value0)
+      client.kv.api.config.http2.try(&.close)
+      client.kv.put(key0, value0)
+    end
+
+    it "respects no reconnects on error" do
+      key0, value0 = "#{TEST_PREFIX}/foo", "bar"
+
+      client = Etcd.from_env
+      client.api.max_retries = 0
+      client.kv.put(key0, value0)
+      client.kv.api.config.http2.try(&.close)
+      expect_raises(Etcd::ConnectionError) do
+        client.kv.put(key0, value0)
+      end
     end
   end
 end

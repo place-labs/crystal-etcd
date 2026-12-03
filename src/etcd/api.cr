@@ -3,79 +3,45 @@ require "http"
 require "./error"
 
 class Etcd::Api
-  # API version
-  property api_version : String
-  property token : String?
+  DEFAULT_HOST            = "localhost"
+  DEFAULT_PORT            = 2379
+  DEFAULT_DNS_TIMEOUT     = 2.seconds
+  DEFAULT_CONNECT_TIMEOUT = 1.second
 
-  getter host : String = DEFAULT_HOST
-  getter port : Int32 = DEFAULT_PORT
+  getter client : Etcd::Client # don't confuse this with the GRPC::Client!
   getter endpoints = [] of URI
-  getter tls_context : HTTP::Client::TLSContext?
-  getter username : String?
-  getter password : String?
+  getter tls_context : HTTP::Client::TLSContext = false
+  getter dns_timeout : Time::Span = DEFAULT_DNS_TIMEOUT
+  getter connect_timeout : Time::Span = DEFAULT_CONNECT_TIMEOUT
+  getter max_retires
 
   # keeps track of the number of times we've tried to connect since the last successful request
   # (will be used to keep trying if we have multiple endpoints)
   getter retries_performed = 0
 
-  # will be rebuilt on failure to point to the next endpoint
-  @connection : HTTP::Client? = nil
+  # If nil, will retry all endpoints
+  setter max_retries : Int32? = nil
 
-  DEFAULT_HOST    = "localhost"
-  DEFAULT_PORT    = 2379
-  DEFAULT_VERSION = "v3"
+  # How long a unary call waits for etcd's answer before the member is treated as unresponsive
+  property request_timeout : Time::Span = GRPC::Client::REQUEST_TIMEOUT
 
-  def initialize(
-    url : URI,
-    api_version : String? = nil,
-    secure = false,
-    username : String? = nil,
-    password : String? = nil,
-    tls_context : HTTP::Client::TLSContext? = nil,
-  )
-    initialize([url], api_version, secure, username, password, tls_context)
-  end
+  getter! config : GRPC::Config?
+
+  # If we're using RBAC with username/password (NOT TLS cert common name auth) then we need a token
+  @auth_token : String? = nil
 
   def initialize(
+    @client : Etcd::Client,
     @endpoints : Array(URI),
-    api_version : String? = nil,
-    @secure = false,
     @username : String? = nil,
     @password : String? = nil,
-    @tls_context : HTTP::Client::TLSContext? = nil,
+    @tls_context : HTTP::Client::TLSContext = false,
+    @dns_timeout : Time::Span = DEFAULT_DNS_TIMEOUT,
+    @connect_timeout : Time::Span = DEFAULT_CONNECT_TIMEOUT,
+    @auth_token : String? = nil,
+    @max_retries : Int32? = nil,
   )
-    @api_version = api_version || DEFAULT_VERSION
-    update_auth_token
   end
-
-  def initialize(
-    host : String = "localhost",
-    port : Int32? = nil,
-    api_version : String? = nil,
-    secure = false,
-    username : String? = nil,
-    password : String? = nil,
-    tls_context : HTTP::Client::TLSContext? = nil,
-  )
-    url = URI.new(
-      scheme: secure ? "https" : "http",
-      host: host,
-      port: port,
-    )
-    initialize(url, api_version, secure, username, password, tls_context)
-  end
-
-  # TODO: Add connection pooling.
-  # Currently, there's contention on the http connection
-  # Better to lease connections from a pool, and use the sclient object
-  # This way, we can reuse the same infra around the connection
-  # def spawn_connection
-  #   if url
-  #     HTTP::Client.new(url.as(URI))
-  #   else
-  #     HTTP::Client.new(host, port)
-  #   end
-  # end
 
   # Converts literals to string type
   protected def to_stringly(value)
@@ -95,163 +61,169 @@ class Etcd::Api
     end
   end
 
-  # :no_doc:
-  # used to move to the next available endpoint in case of failure
-  # exposed for the unit tests
-  def rotate_endpoints
-    Log.debug { "Rotating endpoints" }
-    @endpoints.rotate!
-    @connection = create_connection
-  end
-
-  # current url (may change on failure)
+  # current url (will change when rotate_endpoints is called)
   def url
     @endpoints.first
   end
 
-  # special setter since we need to update the token
-  def set_username_password(username : String? = nil, password : String? = nil)
-    @username = username
-    @password = password
-    update_auth_token
+  def rotate_endpoints
+    @endpoints.rotate!
   end
 
-  # auth/authenticate
-  def authenticate(name : String, password : String)
-    response = post("/auth/authenticate", {name: name, password: password}).body
-    Model::Token.from_json(response).token
+  # this is what we pass to all the services
+  def config
+    @config ||= GRPC::Config.new(http2: create_http2_client)
   end
 
-  def update_auth_token
-    if (username = @username) && (password = @password)
-      @token = authenticate(username, password)
-    else
-      @token = nil
-    end
+  # A fresh connection carries no session, so re-run username/password auth when the client has one.
+  # *rotate* moves to the next member first, so an unresponsive one isn't dialled again.
+  def reconnect(rotate : Bool = true)
+    config.http2.try(&.close)
+    rotate_endpoints if rotate
+    config.http2 = create_http2_client
+    reauthenticate
   end
 
-  protected def connection
-    @connection ||= create_connection
+  # will do nothing unless the client has a username/password
+  def reauthenticate
+    # ask the client (which knows about Auth, etc) to reassign us a token
+    @client.maybe_authenticate
   end
 
-  protected def create_connection
-    client = HTTP::Client.new(
-      url,
-      tls: @tls_context
-    )
-
-    # TODO: make configurable
-    client.dns_timeout = 2.seconds
-    client.connect_timeout = 1.second
-
-    client
-  end
-
-  {% for method in %w(get post put delete) %}
-    # Executes a {{method.id.upcase}} request on the etcd client connection.
-    #
-    # The response status will be automatically checked and a Etcd::ApiError raised if
-    # unsuccessful.
-    # ```
-    def {{method.id}}(path, headers : HTTP::Headers? = nil, body : HTTP::Client::BodyType? = nil)
-      prefixed_path = "/#{api_version}#{path}"
-
-      {% if method == "post" %}
-        # Client expects non-empty JSON POST body
-        body = "{}" if body.nil?
-      {% end %}
-
-      if token = @token
-        if headers = headers || HTTP::Headers.new
-          headers["Authorization"] = token
-        end
-      end
-
+  protected def create_http2_client
+    last_error = nil
+    @endpoints.size.times do
       begin
-        response = connection.{{method.id}}(prefixed_path, headers, body)
-      rescue IO::TimeoutError | Socket::ConnectError
-        @retries_performed += 1
+        if (host = url.host) && (port = url.port)
+          client = GRPC::Client.new(
+            host: host,
+            port: port,
+            ssl_context: @tls_context || false,
+            dns_timeout: @dns_timeout,
+            connect_timeout: @connect_timeout,
+          )
+          client.request_timeout = @request_timeout
+          if token = @auth_token
+            client.default_headers["Authorization"] = token
+          end
 
-        if @retries_performed < @endpoints.size
-          rotate_endpoints
-          return {{method.id}}(path, headers, body)
-        else
-          raise Etcd::ConnectionError.new(url)
+          return client
         end
+      rescue error : IO::Error | OpenSSL::SSL::Error | HTTP2::Error
+        # a bad certificate or a non-HTTP/2 listener is often one member's fault, so try the others
+        last_error = error
+        Log.warn(exception: error) { "Error connecting to #{url}... will rotate and try again, if possible" }
+        rotate_endpoints
       end
+    end
 
-      # if we may be looking at a rotated token, try one more time
-      if @token && response.status == HTTP::Status::UNAUTHORIZED
-        Log.debug { "Attempting to re-authenticate after HTTP 401" }
-        update_auth_token
-        return {{method.id}}(path, headers, body)
+    raise Etcd::ConnectionError.new(cause: last_error)
+  end
+
+  def connection
+    config.http2
+  end
+
+  # Remembered so a reconnect can re-apply it to the new connection
+  def auth_token=(token : String?)
+    @auth_token = token
+    if http2 = config.http2
+      if tok = token
+        http2.default_headers["Authorization"] = tok
       else
-        raise Etcd::ApiError.from_response(response) unless response.success?
+        http2.default_headers.delete("Authorization")
       end
-
-      @retries_performed = 0
-
-      response
     end
+  end
 
-    # Executes a {{method.id.upcase}} request and yields a `HTTP::Client::Response`.
-    #
-    # When working with endpoint that provide stream responses these may be accessed as available
-    # by calling `#body_io` on the yielded response object.
-    #
-    # The response status will be automatically checked and a etcd::ApiError raised if
-    # unsuccessful.
-    def {{method.id}}(path, headers : HTTP::Headers? = nil, body : HTTP::Client::BodyType = nil)
-      path = "/#{api_version}#{path}"
+  # def with_nonreturning_retry(&)
+  #   # retry each endpoint
+  #   @endpoints.size.times do
+  #     begin
+  #       yield
+  #       break
+  #     rescue error : IO::Error
+  #       reconnect
+  #     end
+  #   end
+  # end
 
-      if token = @token
-        if headers = headers || HTTP::Headers.new
-          headers["Authorization"] = token
+  def max_retries
+    case @max_retries
+    when Int32
+      @max_retries.as(Int32)
+    when Nil
+      @endpoints.size
+    else
+      0
+    end
+  end
+
+  # Wraps a block and attempts to deal with down nodes and expired auth tokens.
+  #
+  # Pass `idempotent: false` for writes: once the request may have reached etcd, a transport
+  # error raises `Etcd::Unconfirmed` instead of replaying it, since etcd may already have applied it.
+  # A write replays only if replaying can't undo another client's write in between (compaction).
+  def with_retry(idempotent : Bool = true, &)
+    timed_out = false
+    loop do
+      sent = false
+      begin
+        if config.http2.try(&.closed?)
+          Log.warn { "Underlying http2 connection is closed" }
+          raise Etcd::ConnectionError.new
+        else
+          sent = true
+          result = yield
+
+          # success so reset the retry counter
+          @retries_performed = 0
+
+          return result
+        end
+      rescue error : IO::TimeoutError
+        unconfirmed!(error) if sent && !idempotent
+        # the connection was up and the server did not answer: try one other endpoint, then give up
+        # rather than stall for max_retries timeouts in a row
+        raise error if timed_out
+        timed_out = true
+        reconnect
+      rescue error : IO::Error | Etcd::ConnectionError | Channel::ClosedError
+        unconfirmed!(error) if sent && !idempotent
+        if @retries_performed < max_retries
+          reconnect
+          @retries_performed += 1
+        else
+          raise error
+        end
+      rescue error : GRPC::BadStatus
+        # if the error is UNAUTHENTICATED then we may just need to rotate the auth token;
+        # etcd refused the request, so retrying a write is safe
+        if error.code == GRPC::StatusCode::UNAUTHENTICATED
+          Log.info { "Attempting to rotate auth token at #{url} because of GRPC error: UNAUTHENTICATED" }
+          if @retries_performed < max_retries
+            reauthenticate
+            @retries_performed += 1
+          else
+            raise error
+          end
+        else
+          # Don't trap any other sort of bad status
+          raise error
         end
       end
-
-      connection.{{method.id}}(path, headers, body) do |response|
-        raise Etcd::ApiError.from_response(response) unless response.success?
-        yield response
-      end
     end
 
-    # Executes a {{method.id.upcase}} request on the etcd client connection with a JSON body
-    # formed from the passed `NamedTuple`... or a `Hash`.
-    def {{method.id}}(path, body = nil)
-      headers = HTTP::Headers{
-        "Content-Type" => "application/json",
-      }
-      body = to_stringly(body) unless body.nil?
-      {{method.id}}(path, headers, body.to_json)
-    end
+    raise "Failed to reconnect"
+  end
 
-    # :ditto:
-    def {{method.id}}(path, headers : HTTP::Headers, body = nil)
-      headers["Content-Type"] = "application/json"
-      body = to_stringly(body) unless body.nil?
-      {{method.id}}(path, headers, body.to_json)
+  # Drops the replay but not the reconnect, so the next call has a connection
+  private def unconfirmed!(error : Exception) : NoReturn
+    begin
+      reconnect
+    rescue reconnect_error
+      Log.warn(exception: reconnect_error) { "Reconnect after an unconfirmed write failed" }
     end
-
-    # Executes a {{method.id.upcase}} request on the etcd client connection with a JSON body
-    # formed from the passed `NamedTuple` and yields streamed response entries to the block.
-    def {{method.id}}(path, body : NamedTuple | Hash)
-      headers = HTTP::Headers{
-        "Content-Type" => "application/json",
-      }
-      body = to_stringly(body) unless body.nil?
-      {{method.id}}(path, headers, body.to_json) do |response|
-        yield response
-      end
-    end
-
-    # :ditto:
-    def {{method.id}}(path, headers : HTTP::Headers, body : NamedTuple | Hash)
-      headers["Content-Type"] = "application/json"
-      body = to_stringly(body) unless body.nil?
-      {{method.id}}(path, headers, body.to_json) do |response|
-        yield response
-      end
-    end
-  {% end %}
+    raise Etcd::Unconfirmed.new(error)
+  end
 end

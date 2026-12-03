@@ -10,10 +10,9 @@ authors:
   - James Hill <james@populi.co>
 
 dependencies:
-  simple_retry:
-    github: spider-gazelle/simple_retry
-  tokenizer:
-    github: spider-gazelle/tokenizer
+  grpc:
+    github: atlantis/grpc
+    commit: 9baa5da5585ac823ba39bf70bc1777f9f06aa27b
 
 development_dependencies:
   # Linter

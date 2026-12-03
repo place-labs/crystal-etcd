@@ -26,18 +26,32 @@ module Etcd
 
         # enable RBAC and confirm we can't do stuff anymore
         client.auth.enable
-        expect_raises(Etcd::ApiError) do
+        expect_raises(GRPC::BadStatus) do
           client.kv.put("#{TEST_PREFIX}/hello", "world")
         end
 
         # disable RBAC and confirm we can do stuff again
-        client.set_username_password(TEST_USER, TEST_PASSWORD)
+        client.authenticate(TEST_USER, TEST_PASSWORD)
         client.auth.disable
 
         # clear credentials and make sure we can still do stuff
-        client.set_username_password
+        client.authenticate
         response = client.kv.put("#{TEST_PREFIX}/hello", "world")
         response.should be_a Model::Put
+      end
+    end
+
+    describe "users" do
+      it "can be listed", tags: "localonly" do
+        client = Etcd.from_env
+        client.auth.user_list.should be_a Array(String)
+      end
+
+      it "can have their roles listed", tags: "localonly" do
+        client = Etcd.from_env
+        client.auth.user_add(TEST_USER, TEST_PASSWORD)
+        client.auth.user_grant(ROOT_ROLE, TEST_USER)
+        client.auth.user_get(TEST_USER).should be_a Array(String)
       end
     end
 
@@ -90,10 +104,17 @@ module Etcd
       end
     end
 
+    # The ETCD server you're running tests against must have TLS enabled for this test to pass
     describe "TLS" do
       it "can be used", tags: "localonly" do
-        tls_context = OpenSSL::SSL::Context::Client.new
-        tls_context.verify_mode = OpenSSL::SSL::VerifyMode::NONE
+        tls_context = OpenSSL::SSL::Context::Client.from_hash(
+          {
+            "verify_mode" => "none",
+            "key"         => "#{__DIR__}/certs/test_client_key.pem",
+            "cert"        => "#{__DIR__}/certs/test_client_cert.pem",
+            "ca"          => "#{__DIR__}/certs/test_ca_cert.pem",
+          }
+        )
 
         client = Etcd::Client.new(url: URI.parse("https://localhost:2379"), tls_context: tls_context)
         response = client.kv.put("#{TEST_PREFIX}/hello", "world")

@@ -4,3 +4,6 @@
 /.shards/
 *.dwarf
 /shard.lock
+.DS_Store
+/development/
+.env
